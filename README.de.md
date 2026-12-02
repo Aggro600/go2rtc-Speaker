@@ -20,7 +20,8 @@ tts.speak / Medien ──► go2rtc Speaker ──ffmpeg──► 8-kHz-WAV (von
 ```
 
 1. Home Assistant wandelt den Ton mit ffmpeg um (Mono, 8 kHz, wahlweise Stille davor/danach, Lautstärke) und
-   stellt ihn unter einer zufälligen Einmal-Adresse bereit. (go2rtc lehnt Quellen mit Leerzeichen ab, deshalb
+   stellt ihn unter einer zufälligen, angemeldeten Adresse bereit; go2rtc bekommt einen signierten Link, der
+   2 Minuten gilt, nach dem Abspielen wird der Clip gelöscht. (go2rtc lehnt Quellen mit Leerzeichen ab, deshalb
    passieren die Filter in HA.)
 2. go2rtc spielt die Datei in den Rückkanal des Streams.
 3. Lehnt die Kamera den Rückkanal ab (Reolink antwortet manchmal `wrong response on DESCRIBE`), merkt der

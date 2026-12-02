@@ -23,7 +23,8 @@ tts.speak / media ──► go2rtc Speaker ──ffmpeg──► 8 kHz WAV (serv
 ```
 
 1. Home Assistant converts the audio with ffmpeg (mono, 8 kHz, optional silence before/after, volume) and
-   serves it under a random one-off URL. (go2rtc refuses sources with spaces, so filters are applied in HA.)
+   serves it under a random URL that requires authentication; go2rtc gets a signed link valid for 2 minutes, and
+   the clip is deleted once it has played. (go2rtc refuses sources with spaces, so filters are applied in HA.)
 2. go2rtc plays the clip into the stream's backchannel.
 3. If the camera rejects the backchannel (Reolink sometimes answers `wrong response on DESCRIBE`), the player
    notices and retries automatically.

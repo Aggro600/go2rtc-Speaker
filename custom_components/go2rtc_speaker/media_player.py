@@ -2,18 +2,20 @@
 
 Flow:
 1. Home Assistant converts the audio with ffmpeg into an 8 kHz mono WAV (optional lead-in / tail silence,
-   volume) and serves it under a random URL (go2rtc refuses sources containing spaces, so filters can't be
-   passed to go2rtc directly).
+   volume) and serves it under a random, authenticated URL; go2rtc gets a signed link that expires after
+   2 minutes (go2rtc refuses sources containing spaces, so filters can't be passed to go2rtc directly).
 2. go2rtc is told to play it into the stream's backchannel:
    POST /api/streams?dst=<stream>&src=ffmpeg:<clip>#audio=<codec>#input=file
 3. Some cameras (e.g. Reolink doorbells) sometimes reject the backchannel; this is detected and retried.
-4. When the clip has ended, its producer disappears from /api/streams and the player goes idle.
+4. When the clip has ended, its producer disappears from /api/streams, the clip is dropped and the player
+   goes idle.
 """
 from __future__ import annotations
 
 import asyncio
 import logging
 import secrets
+from datetime import timedelta
 from urllib.parse import quote
 
 from aiohttp import web
@@ -21,6 +23,7 @@ import voluptuous as vol
 
 from homeassistant.components import media_source
 from homeassistant.components.http import HomeAssistantView
+from homeassistant.components.http.auth import async_sign_path
 from homeassistant.components.media_player import (
     PLATFORM_SCHEMA as MEDIA_PLAYER_PLATFORM_SCHEMA,
     BrowseMedia,
@@ -39,7 +42,8 @@ from homeassistant.helpers.network import get_url
 _LOGGER = logging.getLogger(__name__)
 
 DOMAIN = "go2rtc_speaker"
-CLIPS: dict[str, bytes] = {}
+CLIPS: dict[str, bytes] = {}         # token -> WAV; every entity removes only its own token
+SIGN_EXPIRY = timedelta(minutes=2)   # covers the first fetch and all retries in _start
 
 PLATFORM_SCHEMA = MEDIA_PLAYER_PLATFORM_SCHEMA.extend({
     vol.Required(CONF_NAME): cv.string,
@@ -55,11 +59,10 @@ PLATFORM_SCHEMA = MEDIA_PLAYER_PLATFORM_SCHEMA.extend({
 
 
 class ClipView(HomeAssistantView):
-    """Serves the prepared clip to go2rtc (random token, no auth, only the latest clip is kept)."""
+    """Serves a prepared clip to go2rtc; requires authentication (go2rtc gets a signed, short-lived URL)."""
 
     url = "/api/go2rtc_speaker/{token}.wav"
     name = "api:go2rtc_speaker"
-    requires_auth = False
 
     async def get(self, request: web.Request, token: str) -> web.Response:
         data = CLIPS.get(token)
@@ -100,6 +103,7 @@ class Go2rtcSpeaker(MediaPlayerEntity):
         self._attr_volume_level = 1.0
         self._task: asyncio.Task | None = None
         self._clip_url = ""
+        self._token = ""
 
     # ---------- go2rtc API ----------
     async def _post(self, src: str) -> None:
@@ -179,6 +183,18 @@ class Go2rtcSpeaker(MediaPlayerEntity):
         return await media_source.async_browse_media(
             self.hass, media_content_id, content_filter=lambda item: item.media_content_type.startswith("audio/"))
 
+    def _drop_clip(self) -> None:
+        """Forget this entity's clip (other speakers' clips stay)."""
+        if self._token:
+            CLIPS.pop(self._token, None)
+            self._token = ""
+
+    async def async_will_remove_from_hass(self) -> None:
+        if self._task:
+            self._task.cancel()
+            self._task = None
+        self._drop_clip()
+
     async def async_play_media(self, media_type, media_id, **kwargs) -> None:
         if media_source.is_media_source_id(media_id):
             item = await media_source.async_resolve_media(self.hass, media_id, self.entity_id)
@@ -192,12 +208,14 @@ class Go2rtcSpeaker(MediaPlayerEntity):
         self.async_write_ha_state()
         try:
             clip = await self._prepare(url)
-            token = secrets.token_urlsafe(16)
-            CLIPS.clear()
-            CLIPS[token] = clip
-            self._clip_url = f"{get_url(self.hass, allow_external=False)}/api/go2rtc_speaker/{token}.wav"
+            self._drop_clip()
+            self._token = secrets.token_urlsafe(16)
+            CLIPS[self._token] = clip
+            path = async_sign_path(self.hass, f"/api/go2rtc_speaker/{self._token}.wav", SIGN_EXPIRY, use_content_user=True)
+            self._clip_url = f"{get_url(self.hass, allow_external=False)}{path}"
             await self._start(f"ffmpeg:{self._clip_url}#audio={self._codec}#input=file")
         except Exception:
+            self._drop_clip()
             self._attr_state = MediaPlayerState.IDLE
             self.async_write_ha_state()
             raise
@@ -219,6 +237,7 @@ class Go2rtcSpeaker(MediaPlayerEntity):
                 await self._post("")
         except asyncio.CancelledError:
             return
+        self._drop_clip()
         self._attr_state = MediaPlayerState.IDLE
         self.async_write_ha_state()
 
@@ -226,6 +245,7 @@ class Go2rtcSpeaker(MediaPlayerEntity):
         if self._task:
             self._task.cancel()
             self._task = None
+        self._drop_clip()
         await self._post("")
         self._attr_state = MediaPlayerState.IDLE
         self.async_write_ha_state()
